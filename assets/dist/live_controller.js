@@ -1564,6 +1564,16 @@ function executeMorphdom(rootFromElement, rootToElement, modifiedFieldElements, 
           }
           return !fromEl.hasAttribute("data-live-ignore");
         },
+        beforeAttributeUpdated(attributeName, element, mutationType) {
+          if (attributeName !== "value" || mutationType !== "remove") {
+            return true;
+          }
+          if (["checkbox", "radio"].includes(element.type)) {
+            return true;
+          }
+          const keepsItsValue = modifiedFieldElements.includes(element) || element === document.activeElement && null !== getModelDirectiveFromElement(element, false);
+          return !keepsItsValue;
+        },
         beforeNodeRemoved(node) {
           if (!(node instanceof HTMLElement)) {
             return true;
