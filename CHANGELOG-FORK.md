@@ -5,6 +5,15 @@ tracked in [CHANGELOG.md](CHANGELOG.md). Composer consumers reference the fork
 via `dev-3.x` (always the latest commit); the versions below refer to
 `assets/package.json`.
 
+## 3.8.1-pechynho
+
+- Sync with upstream `3.8.1` and the later `3.x` fixes. Upstream now escapes
+  the ids of `data-live-preserve` elements with `CSS.escape()` itself
+  (symfony/ux#4456), so the fork's `[CUSTOM]` markers on those two lines are
+  gone; the fork still escapes the id of the restored placeholder.
+- Upstream sync workflow: `gh pr list`/`gh pr create` now pass `--repo`, so the
+  conflict PR is opened in the fork and not attempted against upstream.
+
 ## 3.7.2-pechynho
 
 - Sync with upstream `3.7.2` (no changes to the fork's TypeScript sources;

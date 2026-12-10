@@ -179,8 +179,11 @@ jobs:
           git commit -m "chore: merge upstream 3.x (source conflicts need manual resolution)"
           git push --force origin "$BRANCH"
 
+          # --repo is required: with an "upstream" remote, gh targets
+          # symfony/ux-live-component by default, where GITHUB_TOKEN cannot
+          # open a PR ("Resource not accessible by integration").
           # Skip PR creation if one is already open for this branch
-          EXISTING_PR=$(gh pr list --head "$BRANCH" --base 3.x --state open --json url --jq '.[0].url')
+          EXISTING_PR=$(gh pr list --repo "$REPO" --head "$BRANCH" --base 3.x --state open --json url --jq '.[0].url')
           if [ -n "$EXISTING_PR" ]; then
             echo "::notice::Existing PR updated: $EXISTING_PR"
             exit 0
@@ -189,7 +192,7 @@ jobs:
           # Try to create PR; fall back to a notice with manual-create URL if the
           # GITHUB_TOKEN cannot create PRs (repo setting "Allow GitHub Actions to
           # create and approve pull requests" disabled).
-          if ! gh pr create \
+          if ! gh pr create --repo "$REPO" \
             --title "Upstream sync — source conflicts" \
             --body "$(cat <<'EOF'
           Automatic merge from `symfony/ux-live-component:3.x` failed due to conflicts in source files.
