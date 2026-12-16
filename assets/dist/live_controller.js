@@ -185,6 +185,18 @@ var BackendResponse_default = class {
   isRenderSkipped() {
     return this.response.headers.has("X-Live-No-Render");
   }
+  /**
+   * Whether a browser would display the body as an HTML page with the origin of the current page,
+   * and not as text, as a download or with another origin.
+   */
+  isHtmlPage() {
+    if (this.response.url && new URL(this.response.url).origin !== window.location.origin) {
+      return false;
+    }
+    const contentType = this.response.headers.get("Content-Type") ?? "";
+    const disposition = this.response.headers.get("Content-Disposition") ?? "";
+    return /^text\/html\s*(;|$)/i.test(contentType.trim()) && !/^attachment/i.test(disposition.trim());
+  }
   async parse() {
     const htmlLength = this.response.headers.get("X-Live-Html-Length");
     if (null === htmlLength) {
@@ -1974,6 +1986,16 @@ var ExternalMutationTracker_default = class {
   }
 };
 
+// src/Util/isHttpUrl.ts
+function isHttpUrl(url) {
+  try {
+    const { protocol } = new URL(url, window.location.href);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 // src/Component/UnsyncedInputsTracker.ts
 var UnsyncedInputsTracker_default = class {
   component;
@@ -2500,7 +2522,7 @@ var Component = class {
         this.hooks.triggerHook("loading.state:finished", this.element);
         this.hooks.triggerHook("response:error", backendResponse, controls);
         if (controls.displayError) {
-          this.renderError(html);
+          this.renderError(html, backendResponse.isHtmlPage());
         }
         this.backendRequest = null;
         thisPromiseResolve(backendResponse);
@@ -2546,11 +2568,15 @@ var Component = class {
     if (!controls.shouldRender) {
       return;
     }
-    if (backendResponse.response.headers.get("Location")) {
+    const redirectUrl = backendResponse.response.headers.get("Location");
+    if (redirectUrl) {
+      if (!isHttpUrl(redirectUrl)) {
+        throw new Error(`Redirecting to "${redirectUrl}" is not allowed: only HTTP and HTTPS URLs are.`);
+      }
       if (this.isTurboEnabled()) {
-        Turbo.visit(backendResponse.response.headers.get("Location"));
+        Turbo.visit(redirectUrl);
       } else {
-        window.location.href = backendResponse.response.headers.get("Location") || "";
+        window.location.href = redirectUrl;
       }
       return;
     }
@@ -2666,7 +2692,7 @@ var Component = class {
     }, this.calculateDebounce(debounce));
   }
   // inspired by Livewire!
-  renderError(html) {
+  renderError(html, isHtmlPage) {
     let modal = document.getElementById("live-component-error");
     if (modal) {
       modal.innerHTML = "";
@@ -2691,9 +2717,14 @@ var Component = class {
     document.body.prepend(modal);
     document.body.style.overflow = "hidden";
     if (iframe.contentWindow) {
-      iframe.contentWindow.document.open();
-      iframe.contentWindow.document.write(html);
-      iframe.contentWindow.document.close();
+      const errorDocument = iframe.contentWindow.document;
+      errorDocument.open();
+      errorDocument.write(isHtmlPage ? html : "<pre></pre>");
+      errorDocument.close();
+      const pre = isHtmlPage ? null : errorDocument.querySelector("pre");
+      if (pre) {
+        pre.textContent = html;
+      }
     }
     const closeModal = (modal2) => {
       modal2?.remove();

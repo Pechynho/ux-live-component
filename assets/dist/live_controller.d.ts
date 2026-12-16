@@ -38,6 +38,11 @@ declare class export_default$2{
      * The body then holds only an empty element, which carries the new props and events in the live attributes of the root element.
      */
     isRenderSkipped(): boolean;
+    /**
+     * Whether a browser would display the body as an HTML page with the origin of the current page,
+     * and not as text, as a download or with another origin.
+     */
+    isHtmlPage(): boolean;
     private parse;
 }
 
