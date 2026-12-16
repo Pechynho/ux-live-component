@@ -8,6 +8,7 @@ import HookManager from '../HookManager';
 import { executeMorphdom } from '../morphdom';
 import ExternalMutationTracker from '../Rendering/ExternalMutationTracker';
 import { normalizeModelName } from '../string_utils';
+import isHttpUrl from '../Util/isHttpUrl';
 import type { ElementDriver } from './ElementDriver';
 import type { PluginInterface } from './plugins/PluginInterface';
 import UnsyncedInputsTracker from './UnsyncedInputsTracker';
@@ -457,7 +458,7 @@ export default class Component {
                 this.hooks.triggerHook('response:error', backendResponse, controls);
 
                 if (controls.displayError) {
-                    this.renderError(html);
+                    this.renderError(html, backendResponse.isHtmlPage());
                 }
 
                 this.backendRequest = null;
@@ -526,12 +527,18 @@ export default class Component {
             return;
         }
 
-        if (backendResponse.response.headers.get('Location')) {
+        const redirectUrl = backendResponse.response.headers.get('Location');
+        if (redirectUrl) {
             // action returned a redirect
+            // a browser refuses these schemes in the Location of a real redirect
+            if (!isHttpUrl(redirectUrl)) {
+                throw new Error(`Redirecting to "${redirectUrl}" is not allowed: only HTTP and HTTPS URLs are.`);
+            }
+
             if (this.isTurboEnabled()) {
-                Turbo.visit(backendResponse.response.headers.get('Location'));
+                Turbo.visit(redirectUrl);
             } else {
-                window.location.href = backendResponse.response.headers.get('Location') || '';
+                window.location.href = redirectUrl;
             }
 
             return;
@@ -686,7 +693,7 @@ export default class Component {
     }
 
     // inspired by Livewire!
-    private renderError(html: string): void {
+    private renderError(html: string, isHtmlPage: boolean): void {
         let modal = document.getElementById('live-component-error');
         if (modal) {
             modal.innerHTML = '';
@@ -713,9 +720,16 @@ export default class Component {
         document.body.prepend(modal);
         document.body.style.overflow = 'hidden';
         if (iframe.contentWindow) {
-            iframe.contentWindow.document.open();
-            iframe.contentWindow.document.write(html);
-            iframe.contentWindow.document.close();
+            const errorDocument = iframe.contentWindow.document;
+            errorDocument.open();
+            // the iframe has the origin of the page: like a browser, only parse an HTML page as HTML
+            errorDocument.write(isHtmlPage ? html : '<pre></pre>');
+            errorDocument.close();
+
+            const pre = isHtmlPage ? null : errorDocument.querySelector('pre');
+            if (pre) {
+                pre.textContent = html;
+            }
         }
 
         const closeModal = (modal: HTMLElement | null) => {

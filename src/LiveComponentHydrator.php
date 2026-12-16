@@ -34,6 +34,7 @@ use Symfony\UX\LiveComponent\Metadata\LiveComponentMetadata;
 use Symfony\UX\LiveComponent\Metadata\LiveComponentMetadataFactory;
 use Symfony\UX\LiveComponent\Metadata\LivePropMetadata;
 use Symfony\UX\LiveComponent\Util\DehydratedProps;
+use Symfony\UX\LiveComponent\Util\LivePropWriter;
 use Symfony\UX\TwigComponent\ComponentAttributes;
 use Twig\Environment;
 use Twig\Runtime\EscaperRuntime;
@@ -67,6 +68,8 @@ final class LiveComponentHydrator
      */
     private array $objectPropMetadata = [];
 
+    private LivePropWriter $propWriter;
+
     /**
      * @param iterable<HydrationExtensionInterface> $hydrationExtensions
      */
@@ -81,6 +84,8 @@ final class LiveComponentHydrator
         if (!$secret) {
             throw new \InvalidArgumentException('A non-empty secret is required.');
         }
+
+        $this->propWriter = new LivePropWriter($propertyAccessor);
     }
 
     public function dehydrate(object $component, ComponentAttributes $attributes, LiveComponentMetadata $componentMetadata): DehydratedProps
@@ -110,7 +115,7 @@ final class LiveComponentHydrator
 
             // 1) Dehydrate main value
             try {
-                $rawPropertyValue = $this->propertyAccessor->getValue($component, $propertyName);
+                $rawPropertyValue = $this->propWriter->read($component, $propertyName);
             } catch (UninitializedPropertyException $exception) {
                 throw new \LogicException(\sprintf('The "%s" property on the "%s" component is uninitialized. Did you forget to pass this into the component?', $propertyName, $component::class), 0, $exception);
             }
@@ -208,41 +213,48 @@ final class LiveComponentHydrator
 
             if ($unmodifiedPropMetadata->hasModifier()) {
                 // the modifier may read the value of the prop itself, which is only known now
-                $this->propertyAccessor->setValue($component, $propMetadata->getName(), $propertyValue);
+                $this->propWriter->write($component, $propMetadata->getName(), $propertyValue);
                 $propMetadata = $unmodifiedPropMetadata->withModifier($component);
             }
 
             /*
              | 2) Set ORIGINAL "writable paths" data for this LiveProp.
              | (which may represent data that was updated on a previous request)
+             | Skip them when the updated identity hydrates to another value.
+             | The previous value may be an entity, and a flush would save the changes.
              */
-            $originalWritablePaths = $this->calculateWritablePaths($propMetadata, $propertyValue, $dehydratedOriginalProps, $frontendName, $component::class);
-            $propertyValue = $this->setWritablePaths(
-                $originalWritablePaths,
-                $frontendName,
-                $propertyValue,
-                $dehydratedOriginalProps,
-            );
+            $hasUpdatedIdentity = false;
+            if ($propMetadata->isIdentityWritable() && $dehydratedUpdatedProps->hasPropValue($frontendName)) {
+                try {
+                    $updatedPropertyValue = $this->hydrateValue($dehydratedUpdatedProps->getPropValue($frontendName), $propMetadata, $component, $updatedObjects);
+                    $hasUpdatedIdentity = true;
+                } catch (HydrationException) {
+                    // bad data from the user: the original value is kept
+                }
+            }
+
+            if (!$hasUpdatedIdentity || $updatedPropertyValue === $propertyValue) {
+                $originalWritablePaths = $this->calculateWritablePaths($propMetadata, $propertyValue, $dehydratedOriginalProps, $frontendName, $component::class);
+                $propertyValue = $this->setWritablePaths(
+                    $originalWritablePaths,
+                    $frontendName,
+                    $propertyValue,
+                    $dehydratedOriginalProps,
+                );
+            }
 
             // set this value now, in case the user sends bad data later
-            $this->propertyAccessor->setValue($component, $propMetadata->getName(), $propertyValue);
+            $this->propWriter->write($component, $propMetadata->getName(), $propertyValue);
 
             /*
-             | 3) Hydrate and set UPDATED data for this LiveProp if one was sent.
+             | 3) Set UPDATED data for this LiveProp if one was sent.
              */
             if ($dehydratedUpdatedProps->hasPropValue($frontendName)) {
                 if (!$propMetadata->isIdentityWritable()) {
                     throw new HydrationException(\sprintf('The model "%s" was sent for update, but it is not writable. Try adding "writable: true" to the $%s property in "%s".', $frontendName, $propMetadata->getName(), $component::class));
                 }
-                try {
-                    $propertyValue = $this->hydrateValue(
-                        $dehydratedUpdatedProps->getPropValue($frontendName),
-                        $propMetadata,
-                        $component,
-                        $updatedObjects,
-                    );
-                } catch (HydrationException $e) {
-                    // swallow this: it's bad data from the user
+                if ($hasUpdatedIdentity) {
+                    $propertyValue = $updatedPropertyValue;
                 }
             }
 
@@ -258,7 +270,7 @@ final class LiveComponentHydrator
             );
 
             try {
-                $this->propertyAccessor->setValue($component, $propMetadata->getName(), $propertyValue);
+                $this->propWriter->write($component, $propMetadata->getName(), $propertyValue);
             } catch (PropertyAccessExceptionInterface $exception) {
                 // This is a writable field. The user likely sent a value that was
                 // unexpected and can't be set - e.g. a string field for an `int` property.
@@ -394,10 +406,11 @@ final class LiveComponentHydrator
 
     /**
      * @param self::CHECKSUM_SLOT_* $slot
+     * @param string                $childId the id of the child component that the props from a parent are for
      */
-    public function addChecksumToData(array $data, string $componentName, string $slot): array
+    public function addChecksumToData(array $data, string $componentName, string $slot, string $childId = ''): array
     {
-        $data[self::CHECKSUM_KEY] = $this->calculateChecksum($data, $componentName, $slot);
+        $data[self::CHECKSUM_KEY] = $this->calculateChecksum($data, $componentName, $slot, $childId);
 
         return $data;
     }
@@ -443,14 +456,14 @@ final class LiveComponentHydrator
     /**
      * @param self::CHECKSUM_SLOT_* $slot
      */
-    private function calculateChecksum(array $dehydratedPropsData, string $componentName, string $slot): string
+    private function calculateChecksum(array $dehydratedPropsData, string $componentName, string $slot, string $childId = ''): string
     {
-        // sort so it is always consistent (frontend could have re-ordered data)
-        $this->recursiveKeySort($dehydratedPropsData);
+        $dehydratedPropsData = $this->canonicalize($dehydratedPropsData);
 
         // bind the MAC to (component name, slot) so a blob minted for component A cannot be replayed as component B,
-        // and a `props` blob cannot be replayed as `propsFromParent` (or vice-versa)
-        $preImage = $componentName."\0".$slot."\0".json_encode($dehydratedPropsData, \JSON_THROW_ON_ERROR);
+        // and a `props` blob cannot be replayed as `propsFromParent` (or vice-versa);
+        // `propsFromParent` blobs are also bound to their child, so that they cannot be replayed on its siblings
+        $preImage = $componentName."\0".$slot."\0".('' !== $childId ? $childId."\0" : '').json_encode($dehydratedPropsData, \JSON_THROW_ON_ERROR);
 
         return base64_encode(hash_hmac('sha256', $preImage, $this->secret, true));
     }
@@ -458,7 +471,7 @@ final class LiveComponentHydrator
     /**
      * @param self::CHECKSUM_SLOT_* $slot
      */
-    private function verifyChecksum(array $identifierPops, string $componentName, string $slot, string $error = 'Invalid checksum sent when updating the live component.'): void
+    private function verifyChecksum(array $identifierPops, string $componentName, string $slot, string $error = 'Invalid checksum sent when updating the live component.', string $childId = ''): void
     {
         if (!\array_key_exists(self::CHECKSUM_KEY, $identifierPops)) {
             throw new HydrationException(\sprintf('Missing "%s" key.', self::CHECKSUM_KEY));
@@ -471,7 +484,7 @@ final class LiveComponentHydrator
         }
 
         try {
-            $expectedChecksum = $this->calculateChecksum($identifierPops, $componentName, $slot);
+            $expectedChecksum = $this->calculateChecksum($identifierPops, $componentName, $slot, $childId);
         } catch (\JsonException $e) {
             throw new HydrationException($error, $e);
         }
@@ -800,7 +813,11 @@ final class LiveComponentHydrator
     {
         $writablePaths = $propMetadata->writablePaths();
         if (\is_array($propertyValue) && $propMetadata->isIdentityWritable()) {
-            $writablePaths = array_merge($writablePaths, $props->getNestedPathsForProperty($frontendPropName));
+            foreach ($props->getNestedPathsForProperty($frontendPropName) as $path) {
+                if (!$this->isPathInsideObjectOfHydrationExtension($propertyValue, $path)) {
+                    $writablePaths[] = $path;
+                }
+            }
         }
 
         $extraSentWritablePaths = $props->calculateUnexpectedNestedPathsForProperty($frontendPropName, $writablePaths);
@@ -813,8 +830,42 @@ final class LiveComponentHydrator
         return $writablePaths;
     }
 
+    /**
+     * Tells whether a path goes through an object that a hydration extension handles, like a Doctrine entity.
+     *
+     * The client can change the keys of a fully-writable array and the properties of the DTOs it holds,
+     * but objects of hydration extensions are sent as identifiers: their properties aren't writable.
+     */
+    private function isPathInsideObjectOfHydrationExtension(array $value, string $path): bool
+    {
+        foreach (explode('.', $path) as $part) {
+            if (\is_object($value)) {
+                foreach ($this->hydrationExtensions as $extension) {
+                    if ($extension->supports($value::class)) {
+                        return true;
+                    }
+                }
+            } elseif (!\is_array($value)) {
+                return false;
+            }
+
+            // read each part like adjustPropertyPathForData() does, e.g. "0?" reads the index 0
+            try {
+                $value = $this->propertyAccessor->getValue($value, \is_array($value) ? \sprintf('[%s]', $part) : $part);
+            } catch (PropertyAccessExceptionInterface) {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
     private function combineAndValidateProps(array $props, array $updatedPropsFromParent, string $componentName): DehydratedProps
     {
+        // hydrate the props in the form they are signed
+        $props = $this->canonicalize($props);
+        $updatedPropsFromParent = $this->canonicalize($updatedPropsFromParent);
+
         $dehydratedOriginalProps = DehydratedProps::createFromPropsArray($props);
         $this->verifyChecksum($dehydratedOriginalProps->getProps(), $componentName, self::CHECKSUM_SLOT_PROPS);
         $dehydratedOriginalProps->removePropValue(self::CHECKSUM_KEY);
@@ -822,7 +873,9 @@ final class LiveComponentHydrator
         // if a parent component is requesting some updates to the props, verify
         // their checksum and apply them as "original props"
         if (\count($updatedPropsFromParent) > 0) {
-            $this->verifyChecksum($updatedPropsFromParent, $componentName, self::CHECKSUM_SLOT_PROPS_FROM_PARENT, 'Invalid checksum for the data sent from the parent component.');
+            $attributes = $dehydratedOriginalProps->getPropValue(self::ATTRIBUTES_KEY, []);
+            $childId = \is_array($attributes) ? (string) ($attributes['id'] ?? '') : '';
+            $this->verifyChecksum($updatedPropsFromParent, $componentName, self::CHECKSUM_SLOT_PROPS_FROM_PARENT, 'Invalid checksum for the data sent from the parent component.', $childId);
             unset($updatedPropsFromParent[self::CHECKSUM_KEY]);
             foreach ($updatedPropsFromParent as $key => $value) {
                 $dehydratedOriginalProps->addPropValue($key, $value);
@@ -832,14 +885,31 @@ final class LiveComponentHydrator
         return $dehydratedOriginalProps;
     }
 
-    private function recursiveKeySort(array &$data): void
+    /**
+     * Puts data in the form the browser sends it back in.
+     *
+     * JavaScript puts the keys that are array indexes first, in ascending order, and writes integral numbers without a fraction.
+     */
+    private function canonicalize(array $data): array
     {
-        foreach ($data as &$value) {
+        $indexes = $others = [];
+
+        foreach ($data as $key => $value) {
             if (\is_array($value)) {
-                $this->recursiveKeySort($value);
+                $value = $this->canonicalize($value);
+            } elseif (\is_float($value) && floor($value) === $value && \PHP_INT_MIN <= $value && $value < \PHP_INT_MAX) {
+                $value = (int) $value;
+            }
+
+            if (\is_int($key) && 0 <= $key && $key < 0xFFFFFFFF) {
+                $indexes[$key] = $value;
+            } else {
+                $others[$key] = $value;
             }
         }
-        ksort($data);
+        ksort($indexes);
+
+        return $indexes + $others;
     }
 
     private function ensureOnUpdatedMethodExists(object $component, string $methodName): void

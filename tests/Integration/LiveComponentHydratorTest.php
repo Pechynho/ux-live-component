@@ -39,6 +39,7 @@ use Symfony\UX\LiveComponent\Tests\Fixtures\Dto\HoldsArrayOfDtos;
 use Symfony\UX\LiveComponent\Tests\Fixtures\Dto\HoldsArrayOfEntities;
 use Symfony\UX\LiveComponent\Tests\Fixtures\Dto\Money;
 use Symfony\UX\LiveComponent\Tests\Fixtures\Dto\ParentDTO;
+use Symfony\UX\LiveComponent\Tests\Fixtures\Dto\ProductLine;
 use Symfony\UX\LiveComponent\Tests\Fixtures\Dto\SimpleDto;
 use Symfony\UX\LiveComponent\Tests\Fixtures\Dto\SimpleDtoInterface;
 use Symfony\UX\LiveComponent\Tests\Fixtures\Dto\Temperature;
@@ -1372,6 +1373,95 @@ final class LiveComponentHydratorTest extends KernelTestCase
                 });
         }];
 
+        yield 'Array of entities: fully writable allows changing the entities' => [static function () {
+            $product1 = persist(ProductFixtureEntity::class, ['name' => 'product1']);
+            $product2 = persist(ProductFixtureEntity::class, ['name' => 'product2']);
+
+            return HydrationTest::create(new class {
+                /**
+                 * @var ProductFixtureEntity[]
+                 */
+                #[LiveProp(writable: true)]
+                public array $products = [];
+            })
+                ->mountWith(['products' => [$product1]])
+                ->assertDehydratesTo(['products' => [$product1->id]])
+                ->userUpdatesProps(['products' => [(string) $product2->id, (string) $product1->id]])
+                ->assertObjectAfterHydration(static function (object $object) use ($product1, $product2) {
+                    self::assertSame([$product2, $product1], $object->products);
+                })
+            ;
+        }];
+
+        yield 'Array of entities: fully writable does not allow changing the properties of the entities' => [static function () {
+            $product = persist(ProductFixtureEntity::class, ['name' => 'original name']);
+
+            return HydrationTest::create(new class {
+                /**
+                 * @var ProductFixtureEntity[]
+                 */
+                #[LiveProp(writable: true)]
+                public array $products = [];
+            })
+                ->mountWith(['products' => [$product]])
+                ->userUpdatesProps(['products' => [(string) $product->id], 'products.0.name' => 'changed name'])
+                ->expectsExceptionDuringHydration(HydrationException::class, '/The model "products\.0\.name" was sent for update, but it is not writable/')
+            ;
+        }];
+
+        yield 'Array of entities: fully writable does not allow changing the properties of the entities through a nullsafe index' => [static function () {
+            $product = persist(ProductFixtureEntity::class, ['name' => 'original name']);
+
+            return HydrationTest::create(new class {
+                /**
+                 * @var \Symfony\UX\LiveComponent\Tests\Fixtures\Entity\ProductFixtureEntity[]
+                 */
+                #[LiveProp(writable: true)]
+                public array $products = [];
+            })
+                ->mountWith(['products' => [$product]])
+                ->userUpdatesProps(['products' => [(string) $product->id], 'products.0?.name' => 'changed name'])
+                ->expectsExceptionDuringHydration(HydrationException::class, '/The model "products\.0\?\.name" was sent for update, but it is not writable/')
+            ;
+        }];
+
+        yield 'Array with DTOs: fully writable does not allow changing the properties of the entities they hold through a nullsafe index' => [static function () {
+            $line = new ProductLine();
+            $line->product = persist(ProductFixtureEntity::class, ['name' => 'original name']);
+            $line->quantity = 1;
+
+            return HydrationTest::create(new class {
+                /**
+                 * @var \Symfony\UX\LiveComponent\Tests\Fixtures\Dto\ProductLine[]
+                 */
+                #[LiveProp(writable: true)]
+                public array $lines = [];
+            })
+                ->mountWith(['lines' => [$line]])
+                ->userUpdatesProps(['lines.0?.product.name' => 'changed name'])
+                ->expectsExceptionDuringHydration(HydrationException::class, '/The model "lines\.0\?\.product\.name" was sent for update, but it is not writable/')
+            ;
+        }];
+
+        yield 'Array with DTOs: fully writable does not allow changing the properties of the entities they hold' => [static function () {
+            $line = new ProductLine();
+            $line->product = persist(ProductFixtureEntity::class, ['name' => 'original name']);
+            $line->quantity = 1;
+
+            return HydrationTest::create(new class {
+                /**
+                 * @var ProductLine[]
+                 */
+                #[LiveProp(writable: true)]
+                public array $lines = [];
+            })
+                ->mountWith(['lines' => [$line]])
+                ->assertDehydratesTo(['lines' => [['product' => $line->product->id, 'quantity' => 1]]])
+                ->userUpdatesProps(['lines.0.quantity' => 2, 'lines.0.product.name' => 'changed name'])
+                ->expectsExceptionDuringHydration(HydrationException::class, '/The model "lines\.0\.product\.name" was sent for update, but it is not writable/')
+            ;
+        }];
+
         yield 'Object: (de)hydrates nested objects with phpdoc typehints' => [function () {
             return HydrationTest::create(new class {
                 #[LiveProp(writable: true)]
@@ -2302,6 +2392,46 @@ final class LiveComponentHydratorTest extends KernelTestCase
         $this->hydrateComponent($component, 'component1', ['@checksum' => 'invalid']);
     }
 
+    public function testWritablePathsOfThePreviousEntityAreNotSetWhenItsIdentityChanges(): void
+    {
+        $product1 = persist(ProductFixtureEntity::class, ['name' => 'product1', 'price' => 100]);
+        $product2 = persist(ProductFixtureEntity::class, ['name' => 'product2', 'price' => 200]);
+
+        $component = new class {
+            #[LiveProp(writable: [LiveProp::IDENTITY, 'price'])]
+            public ProductFixtureEntity $product;
+        };
+        $component->product = $product2;
+        $component->product->price = 1;
+
+        $liveMetadata = $this->createLiveMetadata($component);
+        $props = $this->hydrator()->dehydrate($component, $this->createComponentAttributes(), $liveMetadata)->getProps();
+        $entityManager = self::getContainer()->get('doctrine')->getManager();
+        $entityManager->clear();
+
+        $freshComponent = new ($component::class)();
+        $this->hydrator()->hydrate($freshComponent, $props, ['product' => (string) $product1->id], $liveMetadata);
+
+        $this->assertSame($product1->id, $freshComponent->product->id);
+        $this->assertSame(100, $freshComponent->product->price);
+        $this->assertSame(200, $entityManager->find(ProductFixtureEntity::class, $product2->id)->price);
+
+        $entityManager->clear();
+        $freshComponent = new ($component::class)();
+        $this->hydrator()->hydrate($freshComponent, $props, ['product' => true], $liveMetadata);
+
+        $this->assertSame($product1->id, $freshComponent->product->id);
+        $this->assertSame(100, $freshComponent->product->price);
+        $this->assertSame(200, $entityManager->find(ProductFixtureEntity::class, $product2->id)->price);
+
+        $entityManager->clear();
+        $freshComponent = new ($component::class)();
+        $this->hydrator()->hydrate($freshComponent, $props, ['product' => (string) $product2->id], $liveMetadata);
+
+        $this->assertSame($product2->id, $freshComponent->product->id);
+        $this->assertSame(1, $freshComponent->product->price);
+    }
+
     public function testHydrationTakeUpdatedParentPropsIntoAccount(): void
     {
         $component = new class {
@@ -2461,6 +2591,32 @@ final class LiveComponentHydratorTest extends KernelTestCase
         );
     }
 
+    public function testPropsFromParentIssuedForAnotherChildAreRejected(): void
+    {
+        $componentClass = new class {
+            #[LiveProp(updateFromParent: true)]
+            public bool $editable = false;
+        };
+
+        $liveMetadata = $this->createLiveMetadata($componentClass);
+        $props = $this->hydrator()->dehydrate(
+            new $componentClass(),
+            $this->createComponentAttributes(['id' => 'live-1-2']),
+            $liveMetadata,
+        )->getProps();
+
+        $propsFromParent = $this->hydrator()->addChecksumToData(['editable' => true], '__testing', LiveComponentHydrator::CHECKSUM_SLOT_PROPS_FROM_PARENT, 'live-1-2');
+        $component = new $componentClass();
+        $this->hydrator()->hydrate($component, $props, [], $liveMetadata, $propsFromParent);
+        $this->assertTrue($component->editable);
+
+        $propsFromParent = $this->hydrator()->addChecksumToData(['editable' => true], '__testing', LiveComponentHydrator::CHECKSUM_SLOT_PROPS_FROM_PARENT, 'live-1-1');
+
+        $this->expectException(HydrationException::class);
+        $this->expectExceptionMessage('Invalid checksum for the data sent from the parent component.');
+        $this->hydrator()->hydrate(new $componentClass(), $props, [], $liveMetadata, $propsFromParent);
+    }
+
     public function testPreDehydrateAndPostHydrateHooksCalled(): void
     {
         $mounted = $this->mountComponent('component2');
@@ -2488,7 +2644,7 @@ final class LiveComponentHydratorTest extends KernelTestCase
         $this->assertTrue($component->postHydrateCalled);
     }
 
-    public function testModifierSeesTheValueOfItsOwnProp()
+    public function testModifierSeesTheValueOfItsOwnProp(): void
     {
         $componentClass = new class {
             #[LiveProp(writable: true, modifier: 'lockWhenPublished')]
@@ -2547,6 +2703,38 @@ final class LiveComponentHydratorTest extends KernelTestCase
 
         $this->assertSame('value1', $component->prop1);
         $this->assertSame('value2', $component->prop2);
+    }
+
+    public function testPropsAreHydratedInTheFormTheyAreSigned(): void
+    {
+        $componentClass = new class {
+            #[LiveProp]
+            public array $seats = [3, 7];
+
+            #[LiveProp]
+            public array $priorities = [2 => 'low', 0 => 'high', 1 => 'medium'];
+
+            #[LiveProp]
+            public array $steps = ['review' => 1, 'approve' => 2];
+        };
+
+        $liveMetadata = $this->createLiveMetadata($componentClass);
+        $props = json_decode(json_encode($this->hydrator()->dehydrate(new $componentClass(), $this->createComponentAttributes(), $liveMetadata)->getProps()), true);
+
+        $component = new $componentClass();
+        $this->hydrator()->hydrate($component, $props, [], $liveMetadata);
+        $this->assertSame([3, 7], $component->seats);
+        $this->assertSame(['high', 'medium', 'low'], $component->priorities);
+        $this->assertSame(['review' => 1, 'approve' => 2], $component->steps);
+
+        $component = new $componentClass();
+        $this->hydrator()->hydrate($component, ['seats' => [3, 7.0], 'priorities' => [1 => 'medium', 0 => 'high', 2 => 'low']] + $props, [], $liveMetadata);
+        $this->assertSame([3, 7], $component->seats);
+        $this->assertSame(['high', 'medium', 'low'], $component->priorities);
+
+        $this->expectException(HydrationException::class);
+        $this->expectExceptionMessage('Invalid checksum sent when updating the live component.');
+        $this->hydrator()->hydrate(new $componentClass(), ['steps' => ['approve' => 2, 'review' => 1]] + $props, [], $liveMetadata);
     }
 
     public function testCanDehydrateAndHydrateComponentsWithAttributes(): void
