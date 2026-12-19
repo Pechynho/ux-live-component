@@ -477,7 +477,8 @@ function setValueOnElement(element, value) {
     }
     if (element.type === "checkbox") {
       if (Array.isArray(value)) {
-        element.checked = value.some((val) => val == element.value);
+        const checkboxValue = element.value;
+        element.checked = value.some((val) => val == checkboxValue);
       } else if (element.hasAttribute("value")) {
         element.checked = element.value == value;
       } else {
@@ -3325,6 +3326,7 @@ var SetValueOntoModelFieldsPlugin_default = class {
    */
   synchronizeValueOfModelFields(component) {
     const unsyncedModels = component.getUnsyncedModels();
+    const values = /* @__PURE__ */ new Map();
     component.element.querySelectorAll("[data-model]").forEach((element) => {
       if (!(element instanceof HTMLElement)) {
         throw new Error("Invalid element using data-model.");
@@ -3343,12 +3345,16 @@ var SetValueOntoModelFieldsPlugin_default = class {
       if (unsyncedModels.includes(modelName)) {
         return;
       }
-      const value = component.valueStore.get(modelName);
+      if (!values.has(modelName)) {
+        values.set(modelName, component.valueStore.get(modelName));
+      }
+      const value = values.get(modelName);
       if (value !== void 0) {
         setValueOnElement(element, value);
       }
       if (element instanceof HTMLSelectElement && !element.multiple) {
         component.valueStore.set(modelName, getValueFromElement(element, component.valueStore));
+        values.delete(modelName);
       }
     });
     this.synchronizeValueOfSelectsMappedViaForm(component);
@@ -3625,6 +3631,15 @@ var LiveControllerDefault = class _LiveControllerDefault extends Controller {
     plugins.forEach((plugin) => {
       this.component.addPlugin(plugin);
     });
+    this.component.on("response:error", (backendResponse, controls) => {
+      if (!backendResponse.response.headers.has("X-Live-Props-Expired")) {
+        return;
+      }
+      const event = this.dispatchEvent("props-expired", { response: backendResponse }, true, true);
+      if (event.defaultPrevented) {
+        controls.displayError = false;
+      }
+    });
     this.isComponentFresh = true;
   }
   connectComponent() {
@@ -3741,7 +3756,7 @@ var LiveControllerDefault = class _LiveControllerDefault extends Controller {
   dispatchEvent(name, detail = {}, canBubble = true, cancelable = false) {
     detail.controller = this;
     detail.component = this.proxiedComponent;
-    this.dispatch(name, { detail, prefix: "live", cancelable, bubbles: canBubble });
+    return this.dispatch(name, { detail, prefix: "live", cancelable, bubbles: canBubble });
   }
   onMutations(mutations) {
     mutations.forEach((mutation) => {
