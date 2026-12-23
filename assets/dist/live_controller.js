@@ -141,6 +141,7 @@ var BackendResponse_default = class {
   body;
   liveUrl;
   download = null;
+  data = null;
   parsePromise = null;
   constructor(response) {
     this.response = response;
@@ -158,6 +159,18 @@ var BackendResponse_default = class {
    */
   getDownload() {
     return this.download;
+  }
+  /**
+   * The data the action sent with LiveResponse::data(), or null when it sent none.
+   *
+   * A new Response is returned on each call, so the data can be read more than once, with json(), text(), blob() or arrayBuffer().
+   * Only meaningful once getBody() has resolved, which is the case once the promise returned by Component.action() has resolved.
+   */
+  getData() {
+    if (null === this.data) {
+      return null;
+    }
+    return new Response(this.data.bytes, { headers: { "Content-Type": this.data.type } });
   }
   getLiveUrl() {
     if (void 0 === this.liveUrl) {
@@ -206,6 +219,11 @@ var BackendResponse_default = class {
     const buffer = await this.response.arrayBuffer();
     const splitAt = clampToBuffer(Number.parseInt(htmlLength, 10), buffer.byteLength);
     this.body = new TextDecoder().decode(new Uint8Array(buffer, 0, splitAt));
+    const dataType = this.response.headers.get("X-Live-Data-Type");
+    if (null !== dataType) {
+      this.data = { bytes: buffer.slice(splitAt), type: dataType };
+      return;
+    }
     this.download = {
       // the filename is percent-encoded: headers carry ASCII only
       filename: decodeFilename(this.response.headers.get("X-Live-Download-Filename")),

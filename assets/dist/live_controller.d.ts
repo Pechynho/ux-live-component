@@ -5,9 +5,9 @@ interface Download {
     blob: Blob;
 }
 /**
- * A response may carry a file after the HTML, in the same body.
+ * A response may carry a file, or data for the caller, after the HTML, in the same body.
  *
- * `X-Live-Html-Length` gives the byte offset where the HTML ends and the file
+ * `X-Live-Html-Length` gives the byte offset where the HTML ends and the rest
  * begins, so the two are split without any delimiter to scan for.
  */
 declare class export_default$2{
@@ -15,6 +15,7 @@ declare class export_default$2{
     private body;
     private liveUrl;
     private download;
+    private data;
     private parsePromise;
     constructor(response: Response);
     getBody(): Promise<string>;
@@ -23,6 +24,13 @@ declare class export_default$2{
      * Only meaningful once getBody() has resolved.
      */
     getDownload(): Download | null;
+    /**
+     * The data the action sent with LiveResponse::data(), or null when it sent none.
+     *
+     * A new Response is returned on each call, so the data can be read more than once, with json(), text(), blob() or arrayBuffer().
+     * Only meaningful once getBody() has resolved, which is the case once the promise returned by Component.action() has resolved.
+     */
+    getData(): Response | null;
     getLiveUrl(): string | null;
     /**
      * A URL the browser downloads itself, rather than a file carried in this response.
