@@ -1345,10 +1345,10 @@ the ``#[LiveArg]`` attribute::
 Actions and CSRF Protection
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-When an action is triggered, a POST request is sent with a custom ``Accept``
-header. This header is automatically set and validated for you. In other
-words, you benefit from CSRF protection effortlessly, thanks to the
-``same-origin`` and ``CORS`` policies enforced by browsers.
+When an action is triggered, a POST request is sent with a custom
+``X-Requested-With`` header. This header is automatically set and validated for
+you. In other words, you benefit from CSRF protection effortlessly, thanks to
+the ``same-origin`` and ``CORS`` policies enforced by browsers.
 
 .. warning::
 
@@ -4055,6 +4055,11 @@ The system doesn't handle every edge case, so here are some things to keep in mi
 * If an element is moved from one location in the component to another,
   that change is **lost**: the element will be re-added in its original location
   during the next re-render.
+
+When a Turbo page refresh uses the ``morph`` method and changes the HTML
+inside an existing live component, the same rules apply. For example, a
+validation error that Turbo inserts after a failed form submission can remain
+visible when the next component response omits it.
 
 The Mystical id Attribute
 ~~~~~~~~~~~~~~~~~~~~~~~~~
