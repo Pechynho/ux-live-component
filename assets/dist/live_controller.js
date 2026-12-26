@@ -533,11 +533,11 @@ function getAllModelDirectiveFromElements(element) {
   return directives;
 }
 function getModelDirectiveFromElement(element, throwOnMissing = true) {
-  const dataModelDirectives = getAllModelDirectiveFromElements(element);
-  if (dataModelDirectives.length > 0) {
-    return dataModelDirectives[0];
+  const ownDirective = getAllModelDirectiveFromElements(element)[0];
+  if (ownDirective && ownDirective.action !== "*") {
+    return ownDirective;
   }
-  if (element.getAttribute("name")) {
+  if (element.getAttribute("name") && !(element instanceof HTMLFormElement) && !isCsrfTokenElement(element)) {
     const formElement = element.closest("form");
     if (formElement && "model" in formElement.dataset) {
       const directives = parseDirectives(formElement.dataset.model || "*");
@@ -551,7 +551,7 @@ function getModelDirectiveFromElement(element, throwOnMissing = true) {
       return directive;
     }
   }
-  if (!throwOnMissing) {
+  if (!throwOnMissing || ownDirective) {
     return null;
   }
   throw new Error(
@@ -619,6 +619,9 @@ function isTextareaElement(el) {
 }
 function isNumericalInputElement(element) {
   return element instanceof HTMLInputElement && ["number", "range"].includes(element.type);
+}
+function isCsrfTokenElement(element) {
+  return element.matches('input[data-controller~="csrf-protection"], input[name="_csrf_token"]');
 }
 
 // src/HookManager.ts
@@ -3375,7 +3378,33 @@ var SetValueOntoModelFieldsPlugin_default = class {
         values.delete(modelName);
       }
     });
+    this.restoreDirtyValuesOfFieldsMappedViaForm(component);
     this.synchronizeValueOfSelectsMappedViaForm(component);
+  }
+  /**
+   * Restores the fields bound by their "name" inside a <form data-model> whose model was set while the request was pending.
+   *
+   * The response was rendered without these values, so the morph may have reverted the fields.
+   */
+  restoreDirtyValuesOfFieldsMappedViaForm(component) {
+    const dirtyProps = component.valueStore.getDirtyProps();
+    if (Object.keys(dirtyProps).length === 0) {
+      return;
+    }
+    const unsyncedModels = component.getUnsyncedModels();
+    component.element.querySelectorAll(
+      // setting the value of a hidden input changes its attribute, which would count as an external change
+      'form[data-model] :is(input:not([type="hidden"]), select, textarea)[name]:not([data-model])'
+    ).forEach((element) => {
+      if (!elementBelongsToThisComponent(element, component)) {
+        return;
+      }
+      const modelName = getModelDirectiveFromElement(element, false)?.action;
+      if (!modelName || !(modelName in dirtyProps) || unsyncedModels.includes(modelName)) {
+        return;
+      }
+      setValueOnElement(element, dirtyProps[modelName]);
+    });
   }
   /**
    * Reads back the value of single selects bound by their "name" inside a
