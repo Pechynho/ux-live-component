@@ -9,7 +9,7 @@
 
 import { getByLabelText, getByTestId, getByText, waitFor } from '@testing-library/dom';
 import userEvent from '@testing-library/user-event';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTest, initComponent, shutdownTests } from '../../tools';
 
 const user = userEvent.setup({ delay: null });
@@ -76,6 +76,79 @@ describe('LiveController data-model Tests', () => {
         // but the value was updated
         expect(test.component.valueStore.get('name')).toEqual('Ryan Weaver');
     });
+
+    it('ignores the change of the CSRF field, and keeps the generated token in the field on the next render', async () => {
+        const test = await createTest(
+            { form: { _token: 'csrf-token', name: 'Ryan' } },
+            (data: any) => `
+            <div ${initComponent(data)}>
+                <form data-model="on(change)|*">
+                    <input name="form[name]" value="${data.form.name}">
+                    <input type="hidden" name="form[_token]" value="csrf-token" data-controller="csrf-protection">
+                </form>
+
+                Name is: ${data.form.name}
+            </div>
+        `
+        );
+        const csrfField = test.queryByNameAttribute('form[_token]') as HTMLInputElement;
+
+        csrfField.defaultValue = 'generated-token';
+        csrfField.dispatchEvent(new Event('change', { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        expect(test.component.valueStore.get('form._token')).toEqual('csrf-token');
+
+        test.expectsAjaxCall().serverWillChangeProps((data: any) => {
+            data.form.name = 'Kevin';
+        });
+        await test.component.render();
+
+        await waitFor(() => expect(test.element).toHaveTextContent('Name is: Kevin'));
+        expect(csrfField.value).toEqual('generated-token');
+    });
+
+    it('updates the model of a CSRF field that has its own data-model', async () => {
+        const test = await createTest(
+            { token: 'csrf-token' },
+            (data: any) => `
+            <div ${initComponent(data)}>
+                <form>
+                    <input type="hidden" name="_csrf_token" value="csrf-token" data-controller="csrf-protection" data-model="norender|token">
+                </form>
+            </div>
+        `
+        );
+        const csrfField = test.queryByNameAttribute('_csrf_token') as HTMLInputElement;
+
+        csrfField.defaultValue = 'generated-token';
+        csrfField.dispatchEvent(new Event('change', { bubbles: true }));
+
+        await waitFor(() => expect(test.component.valueStore.get('token')).toEqual('generated-token'));
+    });
+
+    it.each(['form', 'input[type="hidden"]'])(
+        'ignores a change event on %s with a wildcard data-model',
+        async (selector) => {
+            const test = await createTest(
+                { form: { _token: 'csrf-token', name: 'Ryan' } },
+                (data: any) => `
+            <div ${initComponent(data)}>
+                <form name="form" data-model="norender|*">
+                    <input name="form[name]" value="${data.form.name}">
+                    <input type="hidden" name="form[_token]" value="csrf-token" data-controller="csrf-protection" data-model="norender|*">
+                </form>
+            </div>
+        `
+            );
+            const setModel = vi.spyOn(test.component, 'set');
+            const element = test.element.querySelector(selector) as HTMLElement;
+
+            element.dispatchEvent(new Event('change', { bubbles: true }));
+
+            expect(setModel).not.toHaveBeenCalled();
+        }
+    );
 
     it('waits to update data and rerender until change event with on(change)', async () => {
         const test = await createTest(
@@ -784,6 +857,179 @@ describe('LiveController data-model Tests', () => {
 
         getByText(test.element, 'Reload').click();
         await waitFor(() => expect(test.component.valueStore.get('food')).toEqual(''));
+    });
+
+    it('keeps the option set on a select mapped via a form while a request is pending', async () => {
+        const test = await createTest(
+            { food: 'carrot', isSaved: false },
+            (data: any) => `
+            <div ${initComponent(data)}>
+                <form data-model="on(change)|*">
+                    <select name="food" class="${data.isSaved ? 'is-valid' : ''}">
+                        <option value="carrot" ${data.food === 'carrot' ? 'selected' : ''}>🥕</option>
+                        <option value="brocolli" ${data.food === 'brocolli' ? 'selected' : ''}>🥦</option>
+                    </select>
+                </form>
+
+                Food: ${data.food}
+            </div>
+        `
+        );
+
+        test.expectsAjaxCall()
+            .expectActionCalled('save')
+            .serverWillChangeProps((data: any) => {
+                data.isSaved = true;
+            })
+            .delayResponse(20);
+        const savePromise = test.component.action('save');
+
+        const foodSelect = test.queryByNameAttribute('food') as HTMLSelectElement;
+        await waitFor(() => expect(test.element).toHaveAttribute('aria-busy', 'true'));
+        foodSelect.value = 'brocolli';
+        foodSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+        test.expectsAjaxCall().expectUpdatedData({ food: 'brocolli' });
+
+        await savePromise;
+        expect(foodSelect).toHaveClass('is-valid');
+        expect(foodSelect).toHaveValue('brocolli');
+
+        await waitFor(() => expect(test.element).toHaveTextContent('Food: brocolli'));
+    });
+
+    it('keeps the fields mapped via a form that changed while a request was pending', async () => {
+        const test = await createTest(
+            { name: '', foods: [], diet: 'none', isSaved: false },
+            (data: any) => `
+            <div ${initComponent(data)}>
+                <form data-model="norender|*">
+                    <input name="name" value="${data.name}" class="${data.isSaved ? 'is-valid' : ''}">
+                    ${['carrot', 'brocolli', 'leek']
+                        .map(
+                            (food) => `<input
+                                type="checkbox"
+                                name="foods[]"
+                                value="${food}"
+                                aria-label="${food}"
+                                class="${data.isSaved ? 'is-valid' : ''}"
+                                ${data.foods.includes(food) ? 'checked' : ''}
+                            >`
+                        )
+                        .join('')}
+                    ${['none', 'vegan']
+                        .map(
+                            (diet) => `<input
+                                type="radio"
+                                name="diet"
+                                value="${diet}"
+                                aria-label="${diet}"
+                                class="${data.isSaved ? 'is-valid' : ''}"
+                                ${data.diet === diet ? 'checked' : ''}
+                            >`
+                        )
+                        .join('')}
+                </form>
+            </div>
+        `
+        );
+
+        test.expectsAjaxCall()
+            .expectActionCalled('save')
+            .serverWillChangeProps((data: any) => {
+                data.isSaved = true;
+            })
+            .delayResponse(100);
+        const savePromise = test.component.action('save');
+        await waitFor(() => expect(test.element).toHaveAttribute('aria-busy', 'true'));
+
+        const nameInput = test.queryByNameAttribute('name') as HTMLInputElement;
+        nameInput.value = 'Ryan';
+        nameInput.dispatchEvent(new Event('change', { bubbles: true }));
+        await user.click(getByLabelText(test.element, 'carrot'));
+        await user.click(getByLabelText(test.element, 'brocolli'));
+        await user.click(getByLabelText(test.element, 'vegan'));
+
+        await savePromise;
+        expect(nameInput).toHaveClass('is-valid');
+        expect(nameInput).toHaveValue('Ryan');
+        expect(getByLabelText(test.element, 'carrot')).toBeChecked();
+        expect(getByLabelText(test.element, 'brocolli')).toBeChecked();
+        expect(getByLabelText(test.element, 'leek')).not.toBeChecked();
+        expect(getByLabelText(test.element, 'vegan')).toBeChecked();
+        expect(getByLabelText(test.element, 'none')).not.toBeChecked();
+        expect(test.component.valueStore.getDirtyProps()).toEqual({
+            name: 'Ryan',
+            foods: ['carrot', 'brocolli'],
+            diet: 'vegan',
+        });
+    });
+
+    it('keeps what is typed after a change event while a request is pending', async () => {
+        const test = await createTest(
+            { name: '', isSaved: false },
+            (data: any) => `
+            <div ${initComponent(data)}>
+                <form data-model="on(change)|*">
+                    <input name="name" value="${data.name}" class="${data.isSaved ? 'is-valid' : ''}">
+                </form>
+
+                Name: ${data.name}
+            </div>
+        `
+        );
+
+        test.expectsAjaxCall()
+            .expectActionCalled('save')
+            .serverWillChangeProps((data: any) => {
+                data.isSaved = true;
+            })
+            .delayResponse(50);
+        const savePromise = test.component.action('save');
+        await waitFor(() => expect(test.element).toHaveAttribute('aria-busy', 'true'));
+
+        const nameInput = test.queryByNameAttribute('name') as HTMLInputElement;
+        nameInput.value = 'Ry';
+        nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+        nameInput.dispatchEvent(new Event('change', { bubbles: true }));
+        nameInput.value = 'Ryan';
+        nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+
+        test.expectsAjaxCall().expectUpdatedData({ name: 'Ry' });
+
+        await savePromise;
+        expect(nameInput).toHaveClass('is-valid');
+        expect(nameInput).toHaveValue('Ryan');
+
+        await waitFor(() => expect(test.element).toHaveTextContent('Name: Ry'));
+        expect(nameInput).toHaveValue('Ryan');
+    });
+
+    it('takes the value the server gives to a hidden input set while a request was pending', async () => {
+        const test = await createTest(
+            { color: 'red' },
+            (data: any) => `
+            <div ${initComponent(data)}>
+                <form data-model="norender|*">
+                    <input type="hidden" name="color" value="${data.color}">
+                </form>
+            </div>
+        `
+        );
+
+        test.expectsAjaxCall().delayResponse(20);
+        const renderPromise = test.component.render();
+        test.component.set('color', 'Blue');
+        await renderPromise;
+
+        test.expectsAjaxCall()
+            .expectUpdatedData({ color: 'Blue' })
+            .serverWillChangeProps((data: any) => {
+                data.color = 'blue';
+            });
+        await test.component.render();
+
+        expect(test.queryByNameAttribute('color')).toHaveValue('blue');
     });
 
     it('allows model fields to be set manually and rolled into a single request', async () => {
