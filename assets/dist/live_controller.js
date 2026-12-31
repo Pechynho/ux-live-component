@@ -2261,6 +2261,7 @@ var ValueStore_default = class {
 // src/Component/index.ts
 var MAX_ACTIONS_PER_BATCH = 50;
 var Component = class {
+<<<<<<< HEAD
   element;
   name;
   // key is the string event name and value is an array of action names
@@ -2788,6 +2789,399 @@ var Component = class {
     }
     return window.location.pathname + window.location.search === requestUrl;
   }
+=======
+	element;
+	name;
+	listeners;
+	backend;
+	elementDriver;
+	id;
+	fingerprint = "";
+	valueStore;
+	unsyncedInputsTracker;
+	hooks;
+	defaultDebounce = 150;
+	backendRequest = null;
+	pendingActions = [];
+	pendingFiles = {};
+	isRequestPending = false;
+	isRenderRequested = false;
+	isRemoved = false;
+	requestDebounceTimeout = null;
+	nextRequestPromise;
+	nextRequestPromiseResolve;
+	externalMutationTracker;
+	constructor(element, name, props, listeners, id, backend, elementDriver) {
+		this.element = element;
+		this.name = name;
+		this.backend = backend;
+		this.elementDriver = elementDriver;
+		this.id = id;
+		this.listeners = /* @__PURE__ */ new Map();
+		listeners.forEach((listener) => {
+			if (!this.listeners.has(listener.event)) this.listeners.set(listener.event, []);
+			this.listeners.get(listener.event)?.push(listener.action);
+		});
+		this.valueStore = new ValueStore_default(props);
+		this.unsyncedInputsTracker = new UnsyncedInputsTracker_default(this, elementDriver);
+		this.hooks = new HookManager_default();
+		this.resetPromise();
+		this.externalMutationTracker = new ExternalMutationTracker_default(this.element, (element) => elementBelongsToThisComponent(element, this));
+		this.externalMutationTracker.start();
+	}
+	getOriginalId() {
+		this.externalMutationTracker.handlePendingChanges();
+		const originalIds = this.externalMutationTracker.getOriginalIds();
+		return originalIds.has(this.element) ? originalIds.get(this.element) : this.element.getAttribute("id");
+	}
+	addPlugin(plugin) {
+		plugin.attachToComponent(this);
+	}
+	connect() {
+		registerComponent(this);
+		this.hooks.triggerHook("connect", this);
+		this.unsyncedInputsTracker.activate();
+		this.externalMutationTracker.start();
+	}
+	disconnect() {
+		unregisterComponent(this);
+		this.hooks.triggerHook("disconnect", this);
+		this.clearRequestDebounceTimeout();
+		this.unsyncedInputsTracker.deactivate();
+		this.externalMutationTracker.stop();
+	}
+	on(hookName, callback) {
+		this.hooks.register(hookName, callback);
+	}
+	off(hookName, callback) {
+		this.hooks.unregister(hookName, callback);
+	}
+	set(model, value, reRender = false, debounce = false) {
+		const promise = this.nextRequestPromise;
+		const modelName = normalizeModelName(model);
+		if (!this.valueStore.has(modelName)) throw new Error(`Invalid model name "${model}".`);
+		const isChanged = this.valueStore.set(modelName, value);
+		this.hooks.triggerHook("model:set", model, value, this);
+		this.unsyncedInputsTracker.markModelAsSynced(modelName);
+		if (reRender && isChanged) {
+			this.isRenderRequested = true;
+			this.debouncedStartRequest(debounce);
+		}
+		return promise;
+	}
+	getData(model) {
+		const modelName = normalizeModelName(model);
+		if (!this.valueStore.has(modelName)) throw new Error(`Invalid model "${model}".`);
+		return this.valueStore.get(modelName);
+	}
+	action(name, args = {}, debounce = false) {
+		const promise = this.nextRequestPromise;
+		this.pendingActions.push({
+			name,
+			args
+		});
+		this.debouncedStartRequest(debounce);
+		return promise;
+	}
+	files(key, input) {
+		this.pendingFiles[key] = input;
+	}
+	render() {
+		const promise = this.nextRequestPromise;
+		this.isRenderRequested = true;
+		this.tryStartingRequest();
+		return promise;
+	}
+	getUnsyncedModels() {
+		return this.unsyncedInputsTracker.getUnsyncedModels();
+	}
+	emit(name, data, onlyMatchingComponentsNamed = null) {
+		this.performEmit(name, data, false, onlyMatchingComponentsNamed);
+	}
+	emitUp(name, data, onlyMatchingComponentsNamed = null) {
+		this.performEmit(name, data, true, onlyMatchingComponentsNamed);
+	}
+	emitSelf(name, data) {
+		this.doEmit(name, data);
+	}
+	performEmit(name, data, emitUp, matchingName) {
+		findComponents(this, emitUp, matchingName).forEach((component) => {
+			component.doEmit(name, data);
+		});
+	}
+	doEmit(name, data) {
+		if (!this.listeners.has(name)) return;
+		(this.listeners.get(name) || []).forEach((action) => {
+			this.action(action, data, 1);
+		});
+	}
+	isTurboEnabled() {
+		return typeof Turbo !== "undefined" && !this.element.closest("[data-turbo=\"false\"]");
+	}
+	removeFromPage() {
+		this.isRemoved = true;
+		this.disconnect();
+		const element = this.element;
+		for (const name of element.getAttributeNames()) if (name.startsWith("data-live-") && name.endsWith("-value")) element.removeAttribute(name);
+		element.setAttribute("data-live-removing", "");
+		requestAnimationFrame(() => {
+			const animations = (element.getAnimations?.({ subtree: true }) ?? []).filter((animation) => animation.effect?.getComputedTiming().endTime !== Number.POSITIVE_INFINITY);
+			Promise.allSettled(animations.map((animation) => animation.finished)).then(() => {
+				element.remove();
+			});
+		});
+	}
+	tryStartingRequest() {
+		if (this.isRemoved) return;
+		if (!this.backendRequest) {
+			this.performRequest();
+			return;
+		}
+		this.isRequestPending = true;
+	}
+	performRequest() {
+		const thisPromiseResolve = this.nextRequestPromiseResolve;
+		this.resetPromise();
+		this.unsyncedInputsTracker.resetUnsyncedFields();
+		const filesToSend = {};
+		for (const [key, value] of Object.entries(this.pendingFiles)) if (value.files) filesToSend[key] = value.files;
+		const actionsToSend = this.pendingActions.slice(0, 50);
+		const remainingActions = this.pendingActions.slice(50);
+		const requestConfig = {
+			props: this.valueStore.getOriginalProps(),
+			actions: actionsToSend,
+			updated: this.valueStore.getDirtyProps(),
+			children: {},
+			updatedPropsFromParent: this.valueStore.getUpdatedPropsFromParent(),
+			files: filesToSend
+		};
+		this.hooks.triggerHook("request:started", requestConfig);
+		this.backendRequest = this.backend.makeRequest(requestConfig.props, requestConfig.actions, requestConfig.updated, requestConfig.children, requestConfig.updatedPropsFromParent, requestConfig.files);
+		this.hooks.triggerHook("loading.state:started", this.element, this.backendRequest);
+		const historyEntryKey = this.getCurrentHistoryEntryKey();
+		const requestUrl = window.location.pathname + window.location.search;
+		this.pendingActions = remainingActions;
+		this.valueStore.flushDirtyPropsToPending();
+		this.isRequestPending = remainingActions.length > 0;
+		const isRenderRequested = this.isRenderRequested;
+		this.isRenderRequested = false;
+		this.backendRequest.promise.then(async (response) => {
+			const backendResponse = new BackendResponse_default(response);
+			const headers = backendResponse.response.headers;
+			for (const input of Object.values(this.pendingFiles)) input.value = "";
+			const html = await backendResponse.getBody();
+			if (!headers.get("Content-Type")?.includes("application/vnd.live-component+html") && !headers.get("X-Live-Redirect") && !headers.has("X-Live-Remove")) {
+				const controls = { displayError: true };
+				this.valueStore.pushPendingPropsBackToDirty();
+				this.isRenderRequested ||= isRenderRequested;
+				this.hooks.triggerHook("loading.state:finished", this.element);
+				this.hooks.triggerHook("response:error", backendResponse, controls);
+				if (controls.displayError) this.renderError(html, backendResponse.isHtmlPage());
+				this.backendRequest = null;
+				thisPromiseResolve(backendResponse);
+				if (this.isRequestPending) {
+					this.isRequestPending = false;
+					this.performRequest();
+				}
+				return response;
+			}
+			if (backendResponse.isRemoved()) {
+				this.isRemoved = true;
+				this.processRerender(html, backendResponse);
+				this.backendRequest = null;
+				thisPromiseResolve(backendResponse);
+				this.removeFromPage();
+				return response;
+			}
+			const liveUrl = backendResponse.getLiveUrl();
+			if (liveUrl && this.element.isConnected && this.isOnSamePage(historyEntryKey, requestUrl)) history.replaceState(history.state, "", new URL(liveUrl + window.location.hash, window.location.origin));
+			this.processRerender(html, backendResponse);
+			if (isRenderRequested && backendResponse.isRenderSkipped()) {
+				this.isRenderRequested = true;
+				this.isRequestPending = true;
+			}
+			this.backendRequest = null;
+			thisPromiseResolve(backendResponse);
+			if (this.isRequestPending) {
+				this.isRequestPending = false;
+				this.performRequest();
+			}
+			return response;
+		});
+	}
+	processRerender(html, backendResponse) {
+		const controls = { shouldRender: true };
+		this.hooks.triggerHook("render:started", html, backendResponse, controls);
+		if (!controls.shouldRender) return;
+		const redirectUrl = backendResponse.response.headers.get("Location");
+		if (redirectUrl) {
+			if (!isHttpUrl(redirectUrl)) throw new Error(`Redirecting to "${redirectUrl}" is not allowed: only HTTP and HTTPS URLs are.`);
+			if (this.isTurboEnabled()) Turbo.visit(redirectUrl);
+			else window.location.href = redirectUrl;
+			return;
+		}
+		this.hooks.triggerHook("loading.state:finished", this.element);
+		const modifiedModelValues = {};
+		Object.keys(this.valueStore.getDirtyProps()).forEach((modelName) => {
+			modifiedModelValues[modelName] = this.valueStore.get(modelName);
+		});
+		let newElement;
+		try {
+			newElement = htmlToElement(html);
+			if (!newElement.matches("[data-controller~=live]")) throw new Error("A live component template must contain a single root controller element.");
+		} catch (error) {
+			console.error(`There was a problem with the '${this.name}' component HTML returned:`, { id: this.id });
+			throw error;
+		}
+		this.externalMutationTracker.handlePendingChanges();
+		this.externalMutationTracker.stop();
+		if (backendResponse.isRenderSkipped()) this.applyValuesOfSkippedRender(newElement);
+		else executeMorphdom(this.element, newElement, this.unsyncedInputsTracker.getUnsyncedInputs(), (element) => getValueFromElement(element, this.valueStore), this.externalMutationTracker, findChildren(this));
+		this.externalMutationTracker.start();
+		const newProps = this.elementDriver.getComponentProps();
+		this.valueStore.reinitializeAllProps(newProps);
+		const eventsToEmit = this.elementDriver.getEventsToEmit();
+		const browserEventsToDispatch = this.elementDriver.getBrowserEventsToDispatch();
+		Object.keys(modifiedModelValues).forEach((modelName) => {
+			this.valueStore.set(modelName, modifiedModelValues[modelName]);
+		});
+		eventsToEmit.forEach(({ event, data, target, componentName }) => {
+			if (target === "up") {
+				this.emitUp(event, data, componentName);
+				return;
+			}
+			if (target === "self") {
+				this.emitSelf(event, data);
+				return;
+			}
+			this.emit(event, data, componentName);
+		});
+		browserEventsToDispatch.forEach(({ event, payload }) => {
+			this.element.dispatchEvent(new CustomEvent(event, {
+				detail: payload,
+				bubbles: true
+			}));
+		});
+		try {
+			const downloadUrl = backendResponse.getDownloadUrl();
+			const download = backendResponse.getDownload();
+			if (downloadUrl) triggerDownload({ url: downloadUrl });
+			else if (download) triggerDownload(download);
+		} catch (error) {
+			console.error("Could not start the download:", error);
+		}
+		this.hooks.triggerHook("render:finished", this);
+	}
+	applyValuesOfSkippedRender(newElement) {
+		for (const name of [
+			"data-live-props-value",
+			"data-live-events-to-emit-value",
+			"data-live-events-to-dispatch-value"
+		]) {
+			const value = newElement.getAttribute(name);
+			if (null === value) this.element.removeAttribute(name);
+			else this.element.setAttribute(name, value);
+		}
+	}
+	calculateDebounce(debounce) {
+		if (debounce === true) return this.defaultDebounce;
+		if (debounce === false) return 0;
+		return debounce;
+	}
+	clearRequestDebounceTimeout() {
+		if (this.requestDebounceTimeout) {
+			clearTimeout(this.requestDebounceTimeout);
+			this.requestDebounceTimeout = null;
+		}
+	}
+	debouncedStartRequest(debounce) {
+		this.clearRequestDebounceTimeout();
+		this.requestDebounceTimeout = window.setTimeout(() => {
+			this.tryStartingRequest();
+		}, this.calculateDebounce(debounce));
+	}
+	renderError(html, isHtmlPage) {
+		const previousDialog = document.querySelector("dialog#live-component-error");
+		previousDialog?.close();
+		previousDialog?.remove();
+		const dialog = document.createElement("dialog");
+		dialog.id = "live-component-error";
+		Object.assign(dialog.style, {
+			width: "100%",
+			maxWidth: "none",
+			height: "100%",
+			maxHeight: "none",
+			margin: "0",
+			border: "0",
+			padding: "0",
+			backgroundColor: "rgba(0, 0, 0, .5)",
+			overscrollBehavior: "contain"
+		});
+		const closeButton = document.createElement("button");
+		closeButton.type = "button";
+		closeButton.setAttribute("aria-label", "Close");
+		closeButton.textContent = "×";
+		Object.assign(closeButton.style, {
+			position: "absolute",
+			top: "10px",
+			right: "50px",
+			width: "30px",
+			height: "30px",
+			border: "0",
+			borderRadius: "5px",
+			padding: "0",
+			backgroundColor: "#fff",
+			color: "#000",
+			font: "20px/30px sans-serif",
+			cursor: "pointer"
+		});
+		const iframe = document.createElement("iframe");
+		Object.assign(iframe.style, {
+			boxSizing: "border-box",
+			position: "absolute",
+			top: "50px",
+			left: "50px",
+			width: "calc(100% - 100px)",
+			height: "calc(100% - 100px)",
+			borderRadius: "5px",
+			backgroundColor: "Canvas"
+		});
+		dialog.append(closeButton, iframe);
+		document.body.prepend(dialog);
+		if (iframe.contentWindow) {
+			const errorDocument = iframe.contentWindow.document;
+			errorDocument.open();
+			errorDocument.write(isHtmlPage ? html : "<pre></pre>");
+			errorDocument.close();
+			const pre = isHtmlPage ? null : errorDocument.querySelector("pre");
+			if (pre) pre.textContent = html;
+			const title = errorDocument.title || "Error";
+			dialog.setAttribute("aria-label", title);
+			iframe.title = title;
+			iframe.contentWindow.addEventListener("keydown", (event) => {
+				if (event.key === "Escape") dialog.close();
+			});
+		}
+		dialog.addEventListener("close", () => dialog.remove());
+		dialog.addEventListener("click", () => dialog.close());
+		dialog.showModal();
+	}
+	resetPromise() {
+		this.nextRequestPromise = new Promise((resolve) => {
+			this.nextRequestPromiseResolve = resolve;
+		});
+	}
+	_updateFromParentProps(props) {
+		if (this.valueStore.storeNewPropsFromParent(props)) this.render();
+	}
+	getCurrentHistoryEntryKey() {
+		return window.navigation?.currentEntry?.key ?? null;
+	}
+	isOnSamePage(historyEntryKey, requestUrl) {
+		if (this.getCurrentHistoryEntryKey() === historyEntryKey) return true;
+		return window.location.pathname + window.location.search === requestUrl;
+	}
+>>>>>>> upstream/3.x
 };
 function proxifyComponent(component) {
   return new Proxy(component, {
